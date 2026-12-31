@@ -132,9 +132,8 @@ jobs:
                 seen="$cluster"
               fi
             done
-            if [ -n "$seen" ] && [ -z "$clusters" ]; then
-              break
-            fi
+            # Keep watching for the full window. A leftover cluster from the
+            # previous run can disappear before this run's cluster is ACTIVE.
             i=$((i + 1))
             sleep 60
           done

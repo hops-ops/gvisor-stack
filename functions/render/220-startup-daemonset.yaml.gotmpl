@@ -131,14 +131,14 @@ spec:
               args:
               - |
                 set -eu
-                while [ ! -x /host/usr/local/bin/runsc ] || [ ! -x /host/usr/bin/containerd-shim-runsc-v1 ] || [ ! -f /host/var/lib/gvisor/bootstrap.done ]; do
+                while [ ! -x /host/usr/local/bin/runsc ] || [ ! -x /host/usr/bin/containerd-shim-runsc-v1 ] || [ ! -f /host/var/lib/gvisor/bootstrap.done ] || ! grep -q 'runtimes.runsc' /host/etc/containerd/config.toml; do
                   echo "waiting for runsc, containerd shim, and runtime install"
                   if [ -f /host/var/log/gvisor-bootstrap.log ]; then
-                    tail -n 20 /host/var/log/gvisor-bootstrap.log || true
+                    tail -n 40 /host/var/log/gvisor-bootstrap.log || true
                   else
                     echo "bootstrap log is not present yet"
                   fi
-                  ls -l /host/usr/local/bin/runsc /host/usr/bin/containerd-shim-runsc-v1 /host/var/lib/gvisor || true
+                  ls -l /host/usr/local/bin/runsc /host/usr/bin/containerd-shim-runsc-v1 /host/var/lib/gvisor /host/etc/containerd/config.toml || true
                   sleep 10
                 done
                 while kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}' | grep -q '{{ $state.karpenter.startupTaintKey }}'; do
@@ -159,6 +159,8 @@ spec:
                 mountPath: /host/var/log
               - name: varlib
                 mountPath: /host/var/lib
+              - name: containerd
+                mountPath: /host/etc/containerd
               resources:
                 requests:
                   cpu: 10m
@@ -179,6 +181,9 @@ spec:
             - name: varlib
               hostPath:
                 path: /var/lib
+            - name: containerd
+              hostPath:
+                path: /etc/containerd
   providerConfigRef:
     name: {{ $state.kubernetesProviderConfigRef.name }}
     kind: {{ $state.kubernetesProviderConfigRef.kind }}

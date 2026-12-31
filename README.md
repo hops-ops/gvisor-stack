@@ -22,14 +22,13 @@ Node userData follows the current gVisor release layout:
 
 - download the pinned `gvisor.tar.bz2` and check the published SHA-512
 - install `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/`
-- write the nodeadm drop-in for the `runsc` handler before `nodeadm-run`
-- start the reload unit from userData so nodeadm is re-run even when userData
-  executes after `nodeadm-run` has already finished
-- re-run nodeadm after the node joins so containerd loads that handler
+- register the `runsc` handler in the NodeConfig that nodeadm reads on first boot
+- re-run nodeadm only when that handler is still missing after the node joins
 
-nodeadm caches NodeConfig before it reads later drop-ins, and a plain
-containerd restart only reloads that cached config. The bootstrap writes the
-drop-in first, then re-runs nodeadm.
+nodeadm-config caches NodeConfig before userData runs, and a plain containerd
+restart only reloads that cached config. The handler therefore has to be in
+the NodeConfig MIME part. A drop-in written later is a fallback for a nodeadm
+re-run.
 
 ## Prerequisites
 
@@ -66,7 +65,7 @@ The NodePool also sets the startup taint
 `gvisor.hops.ops.com.ai/enabled-not-ready=true:NoSchedule`. Karpenter rejects a
 NodePool that repeats the same taint key and effect in both `taints` and
 `startupTaints`. A DaemonSet removes the startup taint after `runsc`, the
-containerd shim, and the handler reload have finished.
+containerd shim, and the `runsc` handler are ready.
 
 Default nodes are Graviton (`arm64`, families `c7g`, `m7g`, `r7g`, `t4g`, at
 least 2 vCPU). Set `karpenter.architecture: amd64` to use Intel families
