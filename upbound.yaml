@@ -1,0 +1,26 @@
+apiVersion: meta.dev.upbound.io/v2alpha1
+kind: Project
+metadata:
+  name: gvisor-stack
+spec:
+  dependsOn:
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Function
+    package: xpkg.crossplane.io/crossplane-contrib/function-auto-ready
+    version: '^v0'
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.crossplane.io/crossplane-contrib/provider-kubernetes
+    version: '^v1'
+  description: |
+    Installs gVisor (runsc) RuntimeClass sandboxing and provisions Karpenter
+    nodes that register the containerd runsc handler on self-managed EKS.
+  license: Apache-2.0
+  maintainer: Patrick Lee Scott <pat@patscott.io>
+  readme: |
+    # gvisor-stack
+
+    GVisorStack creates the gvisor RuntimeClass and a Karpenter NodePool
+    whose nodes install runsc, the containerd shim, and the runsc handler.
+  repository: ghcr.io/hops-ops/gvisor-stack
+  source: github.com/hops-ops/gvisor-stack

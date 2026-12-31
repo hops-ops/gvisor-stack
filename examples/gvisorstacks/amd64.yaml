@@ -1,0 +1,15 @@
+apiVersion: hops.ops.com.ai/v1alpha1
+kind: GVisorStack
+metadata:
+  name: gvisor
+  namespace: default
+spec:
+  clusterName: production-cluster
+  karpenter:
+    role: production-cluster-node
+    architecture: amd64
+    instanceFamilies:
+    - c7i
+    - m7i
+    - r7i
+    minCPU: 2

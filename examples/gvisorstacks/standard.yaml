@@ -1,0 +1,28 @@
+apiVersion: hops.ops.com.ai/v1alpha1
+kind: GVisorStack
+metadata:
+  name: gvisor
+  namespace: default
+spec:
+  clusterName: production-cluster
+  gvisorRelease: "20261231.0"
+  labels:
+    team: platform
+  karpenter:
+    role: production-cluster-node
+    clusterName: production-cluster
+    nodePoolName: hops-gvisor
+    nodeClassName: hops-gvisor
+    architecture: arm64
+    instanceFamilies:
+    - c7g
+    - m7g
+    - r7g
+    - t4g
+    minCPU: 2
+    includeMetal: false
+    capacityTypes:
+    - on-demand
+    limits:
+      cpu: "64"
+      memory: 256Gi
