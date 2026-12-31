@@ -23,6 +23,8 @@ Node userData follows the current gVisor release layout:
 - download the pinned `gvisor.tar.bz2` and check the published SHA-512
 - install `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/`
 - write the nodeadm drop-in for the `runsc` handler before `nodeadm-run`
+- start the reload unit from userData so nodeadm is re-run even when userData
+  executes after `nodeadm-run` has already finished
 - re-run nodeadm after the node joins so containerd loads that handler
 
 nodeadm caches NodeConfig before it reads later drop-ins, and a plain
