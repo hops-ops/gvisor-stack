@@ -1,0 +1,308 @@
+# code: language=yaml
+#
+# Initialize $state with spec defaults for GVisorStack.
+#
+# gVisor nodes use the EKS-optimized Amazon Linux 2023 AMI. The runsc handler
+# is part of the NodeConfig that nodeadm reads on first boot, and userData
+# installs the runsc binaries before containerd starts.
+#
+
+{{- $xr := getCompositeResource . }}
+{{- $spec := $xr.spec | default dict }}
+{{- $metadata := $xr.metadata | default dict }}
+
+{{- $name := $metadata.name | default "gvisor" }}
+{{- $clusterName := $spec.clusterName | default $name }}
+{{- $namespace := $spec.namespace | default "gvisor-system" }}
+{{- $managementPolicies := list "*" }}
+{{- if hasKey $spec "managementPolicies" }}
+  {{- $managementPolicies = $spec.managementPolicies }}
+{{- end }}
+
+{{- $kindKey := printf "hops.ops.com.ai/%s" (lower $xr.kind) }}
+{{- $defaultLabels := dict
+  "hops.ops.com.ai/managed" "true"
+  $kindKey $name
+}}
+{{- $labels := mergeOverwrite (dict) $defaultLabels ($spec.labels | default dict) }}
+
+{{- $k8sProviderConfigRef := $spec.kubernetesProviderConfigRef | default dict }}
+{{- $k8sProviderConfigRef = dict
+  "name" ($k8sProviderConfigRef.name | default $clusterName)
+  "kind" ($k8sProviderConfigRef.kind | default "ProviderConfig")
+}}
+
+# renovate: datasource=github-releases depName=google/gvisor
+{{- $gvisorRelease := $spec.gvisorRelease | default "20261231.0" }}
+
+{{- $karpenterSpec := $spec.karpenter | default dict }}
+{{- $karpenterRole := $karpenterSpec.role | default "" }}
+{{- if eq $karpenterRole "" }}
+  {{- fail "spec.karpenter.role is required" }}
+{{- end }}
+{{- $karpenterClusterName := $karpenterSpec.clusterName | default $clusterName }}
+{{- $includeMetal := false }}
+{{- if hasKey $karpenterSpec "includeMetal" }}
+  {{- $includeMetal = $karpenterSpec.includeMetal }}
+{{- end }}
+{{- $capacityTypes := $karpenterSpec.capacityTypes | default (list "on-demand") }}
+{{- $architecture := $karpenterSpec.architecture | default "arm64" }}
+{{- $defaultFamilies := list "c7g" "m7g" "r7g" "t4g" }}
+{{- if eq $architecture "amd64" }}
+  {{- $defaultFamilies = list "c7i" "m7i" "r7i" "t3" }}
+{{- end }}
+{{- $instanceFamilies := $karpenterSpec.instanceFamilies | default $defaultFamilies }}
+{{- $minCPU := $karpenterSpec.minCPU | default 2 }}
+{{- $defaultRequirements := list
+  (dict "key" "kubernetes.io/arch" "operator" "In" "values" (list $architecture))
+  (dict "key" "kubernetes.io/os" "operator" "In" "values" (list "linux"))
+  (dict "key" "karpenter.sh/capacity-type" "operator" "In" "values" $capacityTypes)
+  (dict "key" "karpenter.k8s.aws/instance-family" "operator" "In" "values" $instanceFamilies)
+  (dict "key" "karpenter.k8s.aws/instance-cpu" "operator" "Gte" "values" (list (printf "%d" $minCPU)))
+}}
+{{- if not $includeMetal }}
+  {{- $defaultRequirements = append $defaultRequirements (dict
+    "key" "karpenter.k8s.aws/instance-size"
+    "operator" "NotIn"
+    "values" (list "metal" "metal-24xl" "metal-48xl" "metal-16xl" "metal-32xl")
+  ) }}
+{{- end }}
+{{- $requirements := $karpenterSpec.requirements | default $defaultRequirements }}
+
+{{- $taintSpec := $karpenterSpec.taint | default dict }}
+{{- $taint := dict
+  "key" ($taintSpec.key | default "gvisor.hops.ops.com.ai/enabled")
+  "value" ($taintSpec.value | default "true")
+  "effect" ($taintSpec.effect | default "NoSchedule")
+}}
+{{- $startupTaintKey := printf "%s-not-ready" $taint.key }}
+
+{{- $nodeLabels := mergeOverwrite (dict
+  "gvisor.hops.ops.com.ai/enabled" "true"
+) ($karpenterSpec.labels | default dict) }}
+
+{{- $bootstrap := $spec.bootstrapScript | default "" }}
+{{- if eq $bootstrap "" }}
+{{- $bootstrap = `#!/bin/bash
+# Install gVisor (runsc) on an EKS Amazon Linux 2023 node.
+# nodeadm-config reads NodeConfig before userData, so the runsc handler belongs
+# in the NodeConfig MIME part. A drop-in written later is ignored until nodeadm
+# is re-run. A plain containerd restart only reloads the config nodeadm cached.
+set -euxo pipefail
+
+# renovate: datasource=github-releases depName=google/gvisor
+GVISOR_RELEASE="__GVISOR_RELEASE__"
+STATE_DIR="/var/lib/gvisor"
+INSTALL_DIR="/usr/local/bin"
+CONFIG="/etc/containerd/config.toml"
+
+log() { echo "gvisor-bootstrap: $*"; }
+
+case "$(uname -m)" in
+  x86_64) ARCH="x86_64" ;;
+  aarch64) ARCH="aarch64" ;;
+  *) log "unsupported architecture $(uname -m)"; exit 1 ;;
+esac
+
+install -d -m 0755 "$STATE_DIR" "$INSTALL_DIR" /usr/bin /etc/eks/nodeadm.d /etc/containerd
+
+# Fallback drop-in for a later nodeadm re-run when the NodeConfig MIME part
+# was not applied. nodeadm-config has already cached the first NodeConfig.
+cat >/etc/eks/nodeadm.d/10-gvisor.yaml <<'EOF'
+apiVersion: node.eks.aws/v1alpha1
+kind: NodeConfig
+spec:
+  containerd:
+    config: |
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+        runtime_type = "io.containerd.runsc.v1"
+EOF
+
+if [ ! -x "${INSTALL_DIR}/runsc" ] || [ ! -x "${INSTALL_DIR}/containerd-shim-runsc-v1" ] || [ ! -x "${INSTALL_DIR}/gvisor-bin/gvisor_sentry" ]; then
+  if ! command -v bzip2 >/dev/null 2>&1; then
+    dnf install -y bzip2 tar gzip
+  fi
+
+  workdir=$(mktemp -d)
+  trap 'rm -rf "$workdir"' EXIT
+
+  BASE="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/${ARCH}"
+  curl --fail --silent --show-error --location --retry 5 \
+    --output "${workdir}/gvisor.tar.bz2" \
+    "${BASE}/gvisor.tar.bz2"
+  curl --fail --silent --show-error --location --retry 5 \
+    --output "${workdir}/gvisor.tar.bz2.sha512" \
+    "${BASE}/gvisor.tar.bz2.sha512"
+  (
+    cd "$workdir"
+    sha512sum -c gvisor.tar.bz2.sha512
+  )
+  tar -xjf "${workdir}/gvisor.tar.bz2" -C "$INSTALL_DIR"
+  chmod a+rx "${INSTALL_DIR}/runsc" "${INSTALL_DIR}/containerd-shim-runsc-v1"
+  chmod -R a+rX "${INSTALL_DIR}/gvisor-bin"
+  # containerd looks up the shim on PATH. Keep gvisor-bin next to runsc in
+  # both locations because the sentry re-executes from that directory.
+  cp -a "${INSTALL_DIR}/runsc" "${INSTALL_DIR}/containerd-shim-runsc-v1" /usr/bin/
+  rm -rf /usr/bin/gvisor-bin
+  cp -a "${INSTALL_DIR}/gvisor-bin" /usr/bin/gvisor-bin
+  chmod a+rx /usr/bin/runsc /usr/bin/containerd-shim-runsc-v1
+  trap - EXIT
+  rm -rf "$workdir"
+fi
+
+if [ ! -x /usr/bin/containerd-shim-runsc-v1 ] || [ ! -x /usr/local/bin/runsc ]; then
+  log "runsc or containerd-shim-runsc-v1 is missing after install"
+  exit 1
+fi
+
+handler_ready() {
+  [ -f "$CONFIG" ] && grep -q 'runtimes.runsc' "$CONFIG"
+}
+
+restart_containerd_if_running() {
+  if systemctl is-active --quiet containerd; then
+    systemctl restart containerd
+    for _ in $(seq 1 30); do
+      if [ -S /run/containerd/containerd.sock ]; then
+        return 0
+      fi
+      sleep 1
+    done
+    log "containerd socket did not appear after restart"
+    exit 1
+  fi
+}
+
+if handler_ready; then
+  # containerd may already be running if userData started after nodeadm-run.
+  restart_containerd_if_running
+  touch "${STATE_DIR}/bootstrap.done"
+  log "gVisor runtime installed"
+  exit 0
+fi
+
+nodeadm_finished() {
+  nodeadm_state=$(systemctl show -p ActiveState --value nodeadm-run.service || true)
+  nodeadm_exit=$(systemctl show -p ExecMainExitTimestamp --value nodeadm-run.service || true)
+  [ -n "$nodeadm_exit" ] && [ "$nodeadm_exit" != "n/a" ] && [ "$nodeadm_state" != "activating" ] && [ "$nodeadm_state" != "active" ]
+}
+
+# userData normally runs before nodeadm-run. Do not wait here: nodeadm-run
+# starts after userData, and waiting would block the join. The reload unit
+# sets GVISOR_WAIT_FOR_NODEADM=1 and waits.
+if [ "${GVISOR_WAIT_FOR_NODEADM:-}" != "1" ] && ! nodeadm_finished; then
+  log "runsc handler is not in containerd config yet; reload scheduled"
+  exit 0
+fi
+
+# Wait until the first nodeadm run has finished. The oneshot is inactive
+# both before it starts and after it exits, so wait for its exit timestamp.
+# Re-running nodeadm while that join is still in progress races it.
+for _ in $(seq 1 180); do
+  if nodeadm_finished; then
+    break
+  fi
+  sleep 2
+done
+
+if ! nodeadm_finished; then
+  log "nodeadm-run did not finish before the gVisor reload"
+  exit 1
+fi
+
+if handler_ready; then
+  restart_containerd_if_running
+  touch "${STATE_DIR}/bootstrap.done"
+  log "gVisor runtime installed"
+  exit 0
+fi
+
+# Restarting containerd only reloads the config nodeadm already wrote.
+# Re-run nodeadm so it regenerates containerd config from the drop-in,
+# including the runsc runtime handler.
+/usr/bin/nodeadm init \
+  --config-source imds://user-data \
+  --config-source file:///etc/eks/nodeadm.d/ \
+  --config-cache /run/eks/nodeadm/config.json
+
+if ! handler_ready; then
+  log "containerd config is missing the runsc runtime"
+  exit 1
+fi
+
+systemctl restart containerd
+for _ in $(seq 1 30); do
+  if [ -S /run/containerd/containerd.sock ]; then
+    break
+  fi
+  sleep 1
+done
+if [ ! -S /run/containerd/containerd.sock ]; then
+  log "containerd socket is missing after the runsc handler reload"
+  exit 1
+fi
+
+touch "${STATE_DIR}/bootstrap.done"
+log "gVisor runtime installed"
+` }}
+{{- end }}
+
+{{- $discoveryTags := dict "karpenter.sh/discovery" $karpenterClusterName }}
+# aws-eks-cluster tags the cluster security group with aws:eks:cluster-name and
+# does not apply karpenter.sh/discovery to subnets. Callers on those clusters
+# pass subnet IDs. The security group default matches the cluster tag.
+{{- $clusterTags := dict "aws:eks:cluster-name" $karpenterClusterName }}
+{{- $amiSelectorTerms := $karpenterSpec.amiSelectorTerms | default (list (dict "alias" "al2023@latest")) }}
+{{- $subnetSelectorTerms := $karpenterSpec.subnetSelectorTerms | default (list (dict "tags" $discoveryTags)) }}
+{{- $securityGroupSelectorTerms := $karpenterSpec.securityGroupSelectorTerms | default (list (dict "tags" $clusterTags)) }}
+
+{{- $bootstrap = replace "__GVISOR_RELEASE__" $gvisorRelease $bootstrap }}
+{{- $userData := $karpenterSpec.userData | default "" }}
+{{- if eq $userData "" }}
+  # Karpenter AL2023 merges a MIME NodeConfig with its generated NodeConfig.
+  # nodeadm-config reads that NodeConfig before the shell part runs, so the
+  # runsc handler is present when containerd first starts. The shell part
+  # installs runsc. If the handler is still missing after the node joins,
+  # systemd-run re-runs nodeadm from the drop-in.
+  {{- $shell := printf "#!/bin/bash\nset -euxo pipefail\nexec > >(tee -a /var/log/gvisor-bootstrap.log) 2>&1\ninstall -d -m 0755 /usr/local/sbin /var/lib/gvisor /etc/eks/nodeadm.d\ncat >/usr/local/sbin/gvisor-bootstrap <<'BOOTSTRAP'\n%s\nBOOTSTRAP\nchmod 0755 /usr/local/sbin/gvisor-bootstrap\n/usr/local/sbin/gvisor-bootstrap\nif [ ! -f /var/lib/gvisor/bootstrap.done ]; then\n  systemd-run --no-block --collect --unit=gvisor-reload --setenv=GVISOR_WAIT_FOR_NODEADM=1 --property=StandardOutput=append:/var/log/gvisor-bootstrap.log --property=StandardError=append:/var/log/gvisor-bootstrap.log /usr/local/sbin/gvisor-bootstrap\nfi\n" $bootstrap }}
+  {{- $userData = printf "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"//\"\n\n--//\nContent-Type: application/node.eks.aws\n\napiVersion: node.eks.aws/v1alpha1\nkind: NodeConfig\nspec:\n  containerd:\n    config: |\n      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]\n        runtime_type = \"io.containerd.runsc.v1\"\n\n--//\nContent-Type: text/x-shellscript; charset=\"us-ascii\"\n\n%s\n--//--\n" $shell }}
+{{- end }}
+
+{{- $karpenter := dict
+  "role" $karpenterRole
+  "clusterName" $karpenterClusterName
+  "nodePoolName" ($karpenterSpec.nodePoolName | default "hops-gvisor")
+  "nodeClassName" ($karpenterSpec.nodeClassName | default "hops-gvisor")
+  "amiFamily" ($karpenterSpec.amiFamily | default "AL2023")
+  "amiSelectorTerms" $amiSelectorTerms
+  "subnetSelectorTerms" $subnetSelectorTerms
+  "securityGroupSelectorTerms" $securityGroupSelectorTerms
+  "instanceFamilies" $instanceFamilies
+  "includeMetal" $includeMetal
+  "capacityTypes" $capacityTypes
+  "architecture" $architecture
+  "minCPU" $minCPU
+  "requirements" $requirements
+  "limits" ($karpenterSpec.limits | default (dict "cpu" "64" "memory" "256Gi"))
+  "disruption" ($karpenterSpec.disruption | default (dict "consolidationPolicy" "WhenEmptyOrUnderutilized" "consolidateAfter" "5m"))
+  "taint" $taint
+  "startupTaintKey" $startupTaintKey
+  "labels" $nodeLabels
+  "rootVolumeSize" ($karpenterSpec.rootVolumeSize | default "20Gi")
+  "userData" $userData
+  "tags" (mergeOverwrite (dict "Name" (printf "%s-gvisor" $karpenterClusterName)) ($karpenterSpec.tags | default dict))
+}}
+
+{{- $state := dict
+  "name" $name
+  "clusterName" $clusterName
+  "namespace" $namespace
+  "managementPolicies" $managementPolicies
+  "labels" $labels
+  "kubernetesProviderConfigRef" $k8sProviderConfigRef
+  "gvisorRelease" $gvisorRelease
+  "bootstrapScript" $bootstrap
+  "karpenter" $karpenter
+  "observed" (dict)
+  "status" (dict)
+}}

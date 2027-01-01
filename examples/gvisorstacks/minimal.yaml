@@ -1,0 +1,9 @@
+apiVersion: hops.ops.com.ai/v1alpha1
+kind: GVisorStack
+metadata:
+  name: gvisor
+  namespace: default
+spec:
+  clusterName: my-cluster
+  karpenter:
+    role: my-cluster-node

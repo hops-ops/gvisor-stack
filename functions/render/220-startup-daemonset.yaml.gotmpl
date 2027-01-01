@@ -1,0 +1,198 @@
+# code: language=yaml
+#
+# Remove the startup taint after runsc and the containerd handler are ready.
+# The permanent gVisor taint stays in place.
+#
+
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-sa
+  annotations:
+    {{ setResourceNameAnnotation "startup-sa" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: gvisor-startup
+        namespace: {{ $state.namespace }}
+        labels: {{ $state.labels | toJson }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-role
+  annotations:
+    {{ setResourceNameAnnotation "startup-role" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: {{ $state.name }}-gvisor-startup
+        labels: {{ $state.labels | toJson }}
+      rules:
+      - apiGroups: [""]
+        resources: ["nodes"]
+        verbs: ["get", "patch"]
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-binding
+  annotations:
+    {{ setResourceNameAnnotation "startup-binding" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: {{ $state.name }}-gvisor-startup
+        labels: {{ $state.labels | toJson }}
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: {{ $state.name }}-gvisor-startup
+      subjects:
+      - kind: ServiceAccount
+        name: gvisor-startup
+        namespace: {{ $state.namespace }}
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
+---
+apiVersion: kubernetes.m.crossplane.io/v1alpha1
+kind: Object
+metadata:
+  name: {{ $state.name }}-startup-daemonset
+  annotations:
+    {{ setResourceNameAnnotation "startup-daemonset" }}
+  labels: {{ $state.labels | toJson }}
+spec:
+  managementPolicies: {{ $state.managementPolicies | toJson }}
+  forProvider:
+    manifest:
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: gvisor-startup
+        namespace: {{ $state.namespace }}
+        labels: {{ $state.labels | toJson }}
+      spec:
+        selector:
+          matchLabels:
+            app: gvisor-startup
+        template:
+          metadata:
+            labels:
+              app: gvisor-startup
+          spec:
+            serviceAccountName: gvisor-startup
+            nodeSelector:
+              gvisor.hops.ops.com.ai/enabled: "true"
+            tolerations:
+            - key: {{ $state.karpenter.taint.key }}
+              operator: Equal
+              value: {{ $state.karpenter.taint.value | quote }}
+              effect: {{ $state.karpenter.taint.effect }}
+            - key: {{ $state.karpenter.startupTaintKey }}
+              operator: Equal
+              value: "true"
+              effect: {{ $state.karpenter.taint.effect }}
+            containers:
+            - name: startup
+              image: docker.io/alpine/k8s:1.33.4
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                privileged: true
+              env:
+              - name: NODE_NAME
+                valueFrom:
+                  fieldRef:
+                    fieldPath: spec.nodeName
+              command: ["sh", "-c"]
+              args:
+              - |
+                set -eu
+                while [ ! -x /host/usr/local/bin/runsc ] || [ ! -x /host/usr/bin/containerd-shim-runsc-v1 ] || [ ! -f /host/var/lib/gvisor/bootstrap.done ] || ! grep -q 'runtimes.runsc' /host/etc/containerd/config.toml; do
+                  echo "waiting for runsc, containerd shim, and runtime install"
+                  if [ -f /host/var/log/gvisor-bootstrap.log ]; then
+                    tail -n 40 /host/var/log/gvisor-bootstrap.log || true
+                  else
+                    echo "bootstrap log is not present yet"
+                  fi
+                  ls -l /host/usr/local/bin/runsc /host/usr/bin/containerd-shim-runsc-v1 /host/var/lib/gvisor /host/etc/containerd/config.toml || true
+                  sleep 10
+                done
+                while true; do
+                  if ! taints=$(kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}'); then
+                    echo "retrying node lookup for the startup taint"
+                    sleep 5
+                    continue
+                  fi
+                  case "$taints" in
+                    *{{ $state.karpenter.startupTaintKey }}*) ;;
+                    *) break ;;
+                  esac
+                  if kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}-; then
+                    break
+                  fi
+                  echo "retrying startup taint removal"
+                  sleep 5
+                done
+                echo "removed startup taint from $NODE_NAME"
+                sleep infinity
+              volumeMounts:
+              - name: usrlocal
+                mountPath: /host/usr/local
+              - name: usrbin
+                mountPath: /host/usr/bin
+              - name: varlog
+                mountPath: /host/var/log
+              - name: varlib
+                mountPath: /host/var/lib
+              - name: containerd
+                mountPath: /host/etc/containerd
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 64Mi
+            volumes:
+            - name: usrlocal
+              hostPath:
+                path: /usr/local
+            - name: usrbin
+              hostPath:
+                path: /usr/bin
+            - name: varlog
+              hostPath:
+                path: /var/log
+            - name: varlib
+              hostPath:
+                path: /var/lib
+            - name: containerd
+              hostPath:
+                path: /etc/containerd
+  providerConfigRef:
+    name: {{ $state.kubernetesProviderConfigRef.name }}
+    kind: {{ $state.kubernetesProviderConfigRef.kind }}
