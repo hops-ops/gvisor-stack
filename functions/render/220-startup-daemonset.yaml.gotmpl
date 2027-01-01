@@ -141,7 +141,16 @@ spec:
                   ls -l /host/usr/local/bin/runsc /host/usr/bin/containerd-shim-runsc-v1 /host/var/lib/gvisor /host/etc/containerd/config.toml || true
                   sleep 10
                 done
-                while kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}' | grep -q '{{ $state.karpenter.startupTaintKey }}'; do
+                while true; do
+                  if ! taints=$(kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints}'); then
+                    echo "retrying node lookup for the startup taint"
+                    sleep 5
+                    continue
+                  fi
+                  case "$taints" in
+                    *{{ $state.karpenter.startupTaintKey }}*) ;;
+                    *) break ;;
+                  esac
                   if kubectl taint node "$NODE_NAME" {{ $state.karpenter.startupTaintKey }}:{{ $state.karpenter.taint.effect }}-; then
                     break
                   fi

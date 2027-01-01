@@ -178,7 +178,11 @@ spec:
       set -eu
       echo "GUEST_UNAME=$(uname -a)"
       echo "GUEST_KERNEL=$(uname -r)"
+      echo "GUEST_VERSION=$(cat /proc/version)"
       echo "GUEST_DMESG_BEGIN"
+      if ! command -v dmesg >/dev/null 2>&1; then
+        dnf install -y util-linux
+      fi
       dmesg || true
       echo "GUEST_DMESG_END"
     resources:
@@ -231,6 +235,7 @@ RUNTIME_CLASS=$(kubectl get pod gvisor-probe -n gvisor-e2e -o jsonpath='{.spec.r
 POD_NODE=$(kubectl get pod gvisor-probe -n gvisor-e2e -o jsonpath='{.spec.nodeName}')
 GUEST_KERNEL=$(kubectl logs gvisor-probe -n gvisor-e2e | sed -n 's/^GUEST_KERNEL=//p' | tail -n 1)
 GUEST_UNAME=$(kubectl logs gvisor-probe -n gvisor-e2e | sed -n 's/^GUEST_UNAME=//p' | tail -n 1)
+GUEST_VERSION=$(kubectl logs gvisor-probe -n gvisor-e2e | sed -n 's/^GUEST_VERSION=//p' | tail -n 1)
 GUEST_DMESG=$(kubectl logs gvisor-probe -n gvisor-e2e | sed -n '/^GUEST_DMESG_BEGIN$/,/^GUEST_DMESG_END$/p')
 HOST_KERNEL=$(kubectl get node "$POD_NODE" -o jsonpath='{.status.nodeInfo.kernelVersion}')
 NODE_POOL=$(kubectl get node "$POD_NODE" -o jsonpath='{.metadata.labels.karpenter\\.sh/nodepool}')
@@ -246,6 +251,7 @@ echo "PROVIDER_ID=$PROVIDER_ID"
 echo "HOST_KERNEL=$HOST_KERNEL"
 echo "GUEST_KERNEL=$GUEST_KERNEL"
 echo "GUEST_UNAME=$GUEST_UNAME"
+echo "GUEST_VERSION=$GUEST_VERSION"
 echo "GUEST_DMESG<<EOF"
 echo "$GUEST_DMESG"
 echo "EOF"
@@ -271,8 +277,12 @@ if [ "$GUEST_KERNEL" = "$HOST_KERNEL" ]; then
   echo "FAIL: guest kernel matches host kernel; pod fell back to runc"
   exit 1
 fi
-if ! printf '%s\n' "$GUEST_DMESG" | grep -qi gvisor; then
-  echo "FAIL: dmesg does not show the gVisor sentry"
+if ! printf '%s\n' "$GUEST_UNAME" "$GUEST_KERNEL" "$GUEST_VERSION" "$GUEST_DMESG" | grep -qi gvisor; then
+  echo "FAIL: guest kernel output does not show the gVisor sentry"
+  exit 1
+fi
+if printf '%s\n' "$GUEST_DMESG" | grep -qi 'command not found'; then
+  echo "FAIL: dmesg is not available inside the gVisor probe"
   exit 1
 fi
 if printf '%s\n' "$GUEST_DMESG" | grep -qi "$HOST_KERNEL"; then

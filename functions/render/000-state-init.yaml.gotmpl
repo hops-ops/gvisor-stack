@@ -14,7 +14,10 @@
 {{- $name := $metadata.name | default "gvisor" }}
 {{- $clusterName := $spec.clusterName | default $name }}
 {{- $namespace := $spec.namespace | default "gvisor-system" }}
-{{- $managementPolicies := $spec.managementPolicies | default (list "*") }}
+{{- $managementPolicies := list "*" }}
+{{- if hasKey $spec "managementPolicies" }}
+  {{- $managementPolicies = $spec.managementPolicies }}
+{{- end }}
 
 {{- $kindKey := printf "hops.ops.com.ai/%s" (lower $xr.kind) }}
 {{- $defaultLabels := dict
@@ -80,8 +83,7 @@
 
 {{- $bootstrap := $spec.bootstrapScript | default "" }}
 {{- if eq $bootstrap "" }}
-{{- $bootstrap = `
-#!/bin/bash
+{{- $bootstrap = `#!/bin/bash
 # Install gVisor (runsc) on an EKS Amazon Linux 2023 node.
 # nodeadm-config reads NodeConfig before userData, so the runsc handler belongs
 # in the NodeConfig MIME part. A drop-in written later is ignored until nodeadm

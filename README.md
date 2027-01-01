@@ -113,12 +113,13 @@ verification Job. That Job:
 2. Waits until the startup taint is gone.
 3. Starts a pod with `runtimeClassName: gvisor`.
 4. Requires the pod to complete on that node.
-5. Requires `dmesg` inside the pod to show the gVisor sentry, and requires the
-   guest kernel to differ from the host node's `status.nodeInfo.kernelVersion`.
+5. Requires `uname`, `/proc/version`, or `dmesg` inside the pod to show the
+   gVisor sentry, and requires the guest kernel to differ from the host node's
+   `status.nodeInfo.kernelVersion`.
 
 The test fails if the pod never schedules, if Karpenter does not create the
-node, if `dmesg` does not mention gVisor, or if the guest kernel matches the
-host kernel.
+node, if the guest kernel output does not mention gVisor, or if the guest
+kernel matches the host kernel.
 
 The `hops-github-actions` role session lasts 2 hours, so the e2e test and
 ordered cleanup are capped to finish inside that window. A leftover-cleanup
